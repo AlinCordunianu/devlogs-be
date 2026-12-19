@@ -1,0 +1,3 @@
+ALTER TABLE media
+    ADD COLUMN width INTEGER,
+    ADD COLUMN height INTEGER;

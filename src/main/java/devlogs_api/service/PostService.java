@@ -1,6 +1,8 @@
 package devlogs_api.service;
 
 import devlogs_api.dto.PostResponse;
+import devlogs_api.model.Media;
+import devlogs_api.model.MediaStatus;
 import devlogs_api.model.Post;
 import devlogs_api.repository.PostRepository;
 
@@ -20,6 +22,9 @@ import org.springframework.transaction.annotation.Transactional;
 import devlogs_api.model.User;
 import devlogs_api.repository.UserRepository;
 import org.springframework.security.core.Authentication;
+import org.springframework.transaction.support.TransactionTemplate;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 
 
 
@@ -30,12 +35,22 @@ public class PostService {
     private final PostRepository postRepository;
     private final UserRepository userRepository;
 
+    private final PostMediaService postMedia;
+    private final TransactionTemplate transaction;
+    private final EntityManager entityManager;
+
     public PostService(
             PostRepository postRepository,
-            UserRepository userRepository
+            UserRepository userRepository,
+            PostMediaService postMedia,
+            TransactionTemplate transaction,
+            EntityManager entityManager
     ) {
         this.postRepository = postRepository;
         this.userRepository = userRepository;
+        this.postMedia = postMedia;
+        this.transaction = transaction;
+        this.entityManager = entityManager;
     }
 
 
@@ -66,7 +81,11 @@ public class PostService {
                 .author(author)
                 .build();
 
-        return postRepository.save(post);
+        return transaction.execute(status -> {
+            Post saved = postRepository.save(post);
+            postMedia.link(saved.getId(), postMedia.resolve(saved.getContent()).media());
+            return saved;
+        });
     }
 
 
@@ -100,11 +119,7 @@ public class PostService {
 
     public Post updatePost(Long id, UpdatePostRequest request) {
 
-        Post post = postRepository.findById(id)
-            .orElseThrow(() -> new ResponseStatusException(
-                HttpStatus.NOT_FOUND,
-                "Post not found"
-            ));
+        Post current = findPost(id);
 
         if (postRepository.existsBySlugAndIdNot(request.slug(), id)) {
             throw new ResponseStatusException(
@@ -113,12 +128,29 @@ public class PostService {
             );
         }
 
-        post.setTitle(request.title());
-        post.setSlug(request.slug());
-        post.setExcerpt(request.excerpt());
-        post.setContent(request.content());
+        // New images of a live article must be public before it shows them.
+        if ("PUBLISHED".equals(current.getStatus())) {
+            postMedia.publish(postMedia.requireAll(request.content()));
+        }
 
-        return postRepository.save(post);
+        return transaction.execute(status -> {
+            Post post = lockPost(id);
+            List<Media> media = postMedia.resolve(request.content()).media();
+
+            // Someone else published the article while this request was running.
+            if ("PUBLISHED".equals(post.getStatus())
+                    && media.stream().anyMatch(item -> item.getStatus() != MediaStatus.PUBLIC)) {
+                throw changedMeanwhile();
+            }
+
+            post.setTitle(request.title());
+            post.setSlug(request.slug());
+            post.setExcerpt(request.excerpt());
+            post.setContent(request.content());
+            postMedia.link(id, media);
+
+            return postRepository.save(post);
+        });
     }
 
     public void deletePost(Long id) {
@@ -132,26 +164,38 @@ public class PostService {
     }
 
 
-    @Transactional
+    /**
+     * The images are copied to the public bucket first, outside any database
+     * transaction. The post stays a draft unless all of them arrive.
+     */
     public Post publishPost(Long id) {
-        Post post = postRepository.findById(id)
-                .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.NOT_FOUND,
-                        "Post not found"
-                ));
+        Post current = findPost(id);
 
-        if ("PUBLISHED".equals(post.getStatus())) {
-            return post;
+        if ("PUBLISHED".equals(current.getStatus())) {
+            return current;
         }
 
-        post.setStatus("PUBLISHED");
+        String content = current.getContent();
+        List<Media> media = postMedia.requireAll(content);
+        postMedia.publish(media);
 
-        // Store the first publication date.
-        if (post.getPublishedAt() == null) {
-            post.setPublishedAt(OffsetDateTime.now());
-        }
+        return transaction.execute(status -> {
+            Post post = lockPost(id);
 
-        return postRepository.save(post);
+            if (!content.equals(post.getContent())) {
+                throw changedMeanwhile();
+            }
+
+            post.setStatus("PUBLISHED");
+
+            // Store the first publication date.
+            if (post.getPublishedAt() == null) {
+                post.setPublishedAt(OffsetDateTime.now());
+            }
+
+            postMedia.link(id, media);
+            return postRepository.save(post);
+        });
     }
 
     @Transactional
@@ -183,5 +227,27 @@ public class PostService {
         return PostResponse.from(post);
     }
 
+
+    private Post findPost(Long id) {
+        return postRepository.findById(id)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND,
+                        "Post not found"
+                ));
+    }
+
+    /** Re-reads the row, which may already be cached from earlier in the request. */
+    private Post lockPost(Long id) {
+        Post post = findPost(id);
+        entityManager.refresh(post, LockModeType.PESSIMISTIC_WRITE);
+        return post;
+    }
+
+    private static ResponseStatusException changedMeanwhile() {
+        return new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "The article changed while it was being saved. Try again"
+        );
+    }
 
 }
