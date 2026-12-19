@@ -92,6 +92,13 @@
 			<version>2.57.13</version>
 		</dependency>
 
+		<!-- Java has no WebP reader of its own. -->
+		<dependency>
+			<groupId>com.twelvemonkeys.imageio</groupId>
+			<artifactId>imageio-webp</artifactId>
+			<version>3.15.3</version>
+		</dependency>
+
 	</dependencies>
 
 	<build>
